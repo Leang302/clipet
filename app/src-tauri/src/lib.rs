@@ -5,6 +5,7 @@ mod e2e;
 mod ocr;
 #[cfg(target_os = "macos")]
 mod paste_target;
+mod privacy;
 mod retention;
 mod input;
 mod snippets;
@@ -1687,7 +1688,24 @@ pub fn run() {
             sync::input_switch_to,
             sync::input_stop,
             sync::input_answer,
-            sync::input_status
+            sync::input_status,
+            privacy::privacy_status,
+            privacy::privacy_setup_password,
+            privacy::privacy_change_password,
+            privacy::privacy_start_selection,
+            privacy::privacy_list_windows,
+            privacy::privacy_protect_window,
+            privacy::privacy_lock,
+            privacy::privacy_unlock,
+            privacy::privacy_remove,
+            privacy::privacy_auth_get,
+            privacy::privacy_auth_submit,
+            privacy::privacy_auth_cancel,
+            privacy::privacy_save_settings,
+            privacy::privacy_reset,
+            privacy::privacy_set_autostart,
+            privacy::privacy_close_window,
+            privacy::privacy_running_apps
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -1706,6 +1724,8 @@ pub fn run() {
             let sync_service = sync::SyncService::new(handle.clone(), data_dir.clone());
             app.manage(sync_service.clone());
             sync_service.start();
+            let privacy_service = privacy::PrivacyService::new(handle.clone(), data_dir.clone());
+            app.manage(privacy_service.clone());
             clipboard::spawn_monitor(handle.clone(), data_dir, monitor.clone());
             #[cfg(all(feature = "e2e", target_os = "macos"))]
             e2e::start(
@@ -1787,6 +1807,37 @@ pub fn run() {
                 ],
             )?;
 
+            // Screen privacy (Windows only): its own submenu above Quit.
+            let privacy_status_item = MenuItem::with_id(
+                app,
+                "privacy_status",
+                "Nothing protected",
+                false,
+                None::<&str>,
+            )?;
+            if privacy_service.supported() {
+                let privacy_menu = Submenu::with_items(
+                    app,
+                    "Screen Privacy",
+                    true,
+                    &[
+                        &privacy_status_item,
+                        &PredefinedMenuItem::separator(app)?,
+                        &MenuItem::with_id(app, "privacy_protect_window", "Protect Window", true, None::<&str>)?,
+                        &MenuItem::with_id(app, "privacy_protect_region", "Protect Region", true, None::<&str>)?,
+                        &MenuItem::with_id(app, "privacy_lock_all", "Lock All", true, None::<&str>)?,
+                        &MenuItem::with_id(app, "privacy_unlock", "Unlock Protected Area…", true, None::<&str>)?,
+                        &MenuItem::with_id(app, "privacy_unlock_all", "Unlock All…", true, None::<&str>)?,
+                        &PredefinedMenuItem::separator(app)?,
+                        &MenuItem::with_id(app, "privacy_manage", "Manage Protected Areas…", true, None::<&str>)?,
+                        &MenuItem::with_id(app, "privacy_settings", "Privacy Settings…", true, None::<&str>)?,
+                    ],
+                )?;
+                let n = menu.items()?.len();
+                menu.insert(&privacy_menu, n - 1)?;
+                menu.insert(&PredefinedMenuItem::separator(app)?, n)?;
+            }
+
             let monitor_for_menu = monitor.clone();
             let tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -1816,10 +1867,54 @@ pub fn run() {
                     "snippets_pause_30" => snippets::service(app).pause_for(Some(30)),
                     "snippets_pause_60" => snippets::service(app).pause_for(Some(60)),
                     "snippets_pause_indefinite" => snippets::service(app).pause_for(None),
-                    "quit" => app.exit(0),
+                    // Asks for the password first while anything is protected.
+                    "quit" => privacy::service(app).request_quit(),
+                    "privacy_protect_window" => {
+                        let svc = privacy::service(app);
+                        std::thread::spawn(move || { let _ = svc.start_selection(privacy::session::SelectMode::Window); });
+                    }
+                    "privacy_protect_region" => {
+                        let svc = privacy::service(app);
+                        std::thread::spawn(move || { let _ = svc.start_selection(privacy::session::SelectMode::Region); });
+                    }
+                    "privacy_lock_all" => {
+                        let svc = privacy::service(app);
+                        std::thread::spawn(move || { let _ = svc.lock_all(); });
+                    }
+                    "privacy_unlock" => {
+                        let svc = privacy::service(app);
+                        std::thread::spawn(move || svc.unlock_interface());
+                    }
+                    "privacy_unlock_all" => {
+                        let svc = privacy::service(app);
+                        std::thread::spawn(move || { let _ = svc.unlock(None); });
+                    }
+                    "privacy_manage" => privacy::service(app).open_tab("areas"),
+                    "privacy_settings" => privacy::service(app).open_tab("settings"),
                     _ => {}
                 })
                 .build(app)?;
+
+            // The tray icon gets a dot while anything is protected.
+            {
+                let icon = app.default_window_icon().unwrap();
+                let base = tauri::image::Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height());
+                let badged = privacy::badge_icon(&base);
+                let (tray, status_item, h) = (tray.clone(), privacy_status_item.clone(), handle.clone());
+                privacy_service.set_tray_listener(move |count| {
+                    let icon = if count > 0 { badged.clone() } else { base.clone() };
+                    let text = match count {
+                        0 => "Nothing protected".to_string(),
+                        1 => "1 area protected".to_string(),
+                        n => format!("{n} areas protected"),
+                    };
+                    let (tray, item) = (tray.clone(), status_item.clone());
+                    let _ = h.run_on_main_thread(move || {
+                        let _ = tray.set_icon(Some(icon));
+                        let _ = item.set_text(text);
+                    });
+                });
+            }
 
             let handle_for_status = handle.clone();
             snippet_service.set_status_listener(move |status| {
@@ -1863,6 +1958,21 @@ pub fn run() {
                 });
             });
             snippet_service.start(monitor.clone());
+            // Privacy shortcuts and registered-app watching (Windows only).
+            privacy_service.start();
+
+            // Alt+F4 on the privacy window hides it; a pending password
+            // request is cancelled, leaving everything locked.
+            if let Some(win) = app.get_webview_window(privacy::WINDOW_LABEL) {
+                let handle = app.handle().clone();
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let svc = privacy::service(&handle);
+                        std::thread::spawn(move || svc.close_requested());
+                    }
+                });
+            }
 
             // Global shortcut: ⌘⇧V on macOS, Ctrl+Shift+V elsewhere. (SUPER is
             // the Windows key on Windows — Win+Shift+V, next to the OS's own

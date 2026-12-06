@@ -1,0 +1,39 @@
+name: Screen privacy (live Windows tests)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["privacy-windows-tests"]
+
+jobs:
+  live:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri
+      - run: npm ci
+      # tauri::generate_context! embeds the built frontend.
+      - run: npm run build
+      - name: Unit tests
+        working-directory: app/src-tauri
+        run: cargo test --lib privacy
+      - name: Live overlay tests (real Notepad windows, screen sampling)
+        working-directory: app/src-tauri
+        run: cargo test --lib privacy::win -- --include-ignored --test-threads=1 --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: privacy-screenshots
+          path: app/src-tauri/target/privacy-shots/
+          if-no-files-found: ignore

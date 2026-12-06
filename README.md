@@ -84,6 +84,12 @@ Built with Tauri 2 (Rust) + React/TypeScript + SQLite.
 - Optional automatic cleanup: keep history forever (the default), or for 1, 7, 30 or 90 days, or a custom number of days. Favorites, pinned items and snippets are protected, and Clipet shows how many items a setting would delete before it deletes anything.
 - No accounts, no cloud, no telemetry. Text recognition runs on-device, and snippet values are never logged.
 
+**Screen Privacy (Windows)**
+- Cover one window, or a fixed part of the screen, with a blurred or blacked-out overlay while you keep using everything else: **Ctrl+Alt+B** (window) or **Ctrl+Alt+R** (region), or **Screen Privacy** in the tray menu.
+- Locking never asks for a password. Unlocking, removing a locked area, weakening the settings and quitting while something is locked all need your master password (stored only as a salted Argon2id hash, sealed with Windows DPAPI).
+- Window overlays follow their window (move, resize, snap, other monitors) and hide while it's minimized; other apps in front stay uncovered. Apps can be registered to be protected as soon as they open, and unlocked areas can lock again automatically.
+- It's a visual cover, not encryption: ending Clipet removes it, and taskbar previews or some capture tools may still show the content. Details, limits and the Windows test plan: [docs/SCREEN_PRIVACY.md](docs/SCREEN_PRIVACY.md). **Not yet tried on a Windows PC.**
+
 ## Install
 
 Builds are written to `release/` (not committed to git, see [Development](#development) to build them):

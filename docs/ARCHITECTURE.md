@@ -94,6 +94,10 @@ Destination applications still decide which pasteboard items and formats they ac
 
 Peer-to-peer history sync between paired devices over iroh (QUIC, hole punching, relay fallback), in `src-tauri/src/sync/`. Capture and the history commands call `sync::journal` after each change; a per-device outbox (`sync_events`) and per-peer cursors in `clipflow.sqlite3` make delivery restart-safe. Clipboard sync design: `docs/SYNC.md`. Devices, pairing and mouse / keyboard sharing (`src-tauri/src/input/`): `docs/CONNECT.md`.
 
+## Screen Privacy (Windows)
+
+Password-protected overlays over other apps' windows or fixed screen regions, in `src-tauri/src/privacy/` (platform-independent auth, sessions, settings, geometry, blur) and `privacy/win/` (a dedicated Win32 thread that owns native overlay windows, the selection surface and WinEvent hooks). The `privacy` webview window (`src/PrivacyWindow.tsx`) is the password dialog, first-time setup and the management view. Design, decisions and limitations: `docs/SCREEN_PRIVACY.md`.
+
 ## Known gaps (tracked, not hidden)
 
 - No file/HTML/RTF clipboard capture yet (see above).

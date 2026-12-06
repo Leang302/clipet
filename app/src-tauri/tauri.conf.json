@@ -55,6 +55,19 @@
         "acceptFirstMouse": true
       },
       {
+        "label": "privacy",
+        "title": "Screen Privacy — Clipet",
+        "width": 520,
+        "height": 620,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "resizable": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": true
+      },
+      {
         "label": "editor",
         "title": "Annotate — Clipet",
         "width": 1000,

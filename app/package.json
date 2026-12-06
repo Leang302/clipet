@@ -10,6 +10,7 @@
     "tauri": "tauri",
     "tauri:build:mac": "./scripts/build-macos.sh",
     "test:ui": "vite build && node tests/ui-regression.cjs dist",
+    "test:privacy-ui": "vite build && node tests/privacy-ui.cjs dist",
     "screenshots": "vite build && node scripts/screenshots.cjs"
   },
   "dependencies": {
