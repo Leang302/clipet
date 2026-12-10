@@ -1194,7 +1194,7 @@ function SettingsForm(props: { settings: SnippetSettings; onChange: (patch: Part
     <div className="snippet-form">
       <p className="snippet-note">
         Password fields: typing a shortcut there never expands — macOS hides what you type in password fields from
-        other apps, and Clipet doesn't work around that. To insert a snippet there, open Clipet (⌘⇧V), go to
+        other apps, and Clipet doesn't work around that. To insert a snippet there, open Clipet (⌃⌘V by default), go to
         Snippets and press Enter; it pastes like ⌘V, which works wherever the field allows pasting.
       </p>
       <label className="snippet-check">

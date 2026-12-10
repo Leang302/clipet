@@ -99,9 +99,14 @@ pub enum Handoff {
     AlreadyFocused,
     /// Another window of the app came forward; the remembered one was raised.
     Raised,
-    /// The remembered window is gone (closed) or never regained focus.
+    /// The remembered window never confirmed focus (it still exists).
     Unconfirmed,
+    /// The remembered window no longer exists: it was closed.
+    Closed,
 }
+
+/// kAXErrorInvalidUIElement: the element no longer exists.
+const AX_ERROR_INVALID_ELEMENT: i32 = -25202;
 
 /// Makes `window` the focused window of app `pid` again, waiting up to
 /// `timeout` for the app to confirm it.
@@ -125,9 +130,11 @@ pub fn refocus(pid: i32, window: &WindowRef, timeout: Duration) -> Handoff {
             CFBoolean::true_value().as_concrete_TypeRef() as _,
         );
         let raise = CFString::new("AXRaise");
-        if AXUIElementPerformAction(window.0, raise.as_concrete_TypeRef() as _) != 0 {
-            // The window no longer exists.
-            return Handoff::Unconfirmed;
+        match AXUIElementPerformAction(window.0, raise.as_concrete_TypeRef() as _) {
+            0 => {}
+            AX_ERROR_INVALID_ELEMENT => return Handoff::Closed,
+            // Some apps don't support raising; keep the earlier behavior.
+            _ => return Handoff::Unconfirmed,
         }
     }
     while Instant::now() < deadline {
@@ -237,6 +244,18 @@ pub fn window_title(window: &WindowRef) -> Option<String> {
     unsafe { string_attribute(window.0, "AXTitle") }
 }
 
+/// Presses the window's close button. Test builds only.
+#[cfg(feature = "e2e")]
+pub fn close_window(window: &WindowRef) -> bool {
+    unsafe {
+        let Some(button) = copy_attribute(window.0, "AXCloseButton") else { return false };
+        let press = CFString::new("AXPress");
+        let status = AXUIElementPerformAction(button, press.as_concrete_TypeRef() as _);
+        CFRelease(button);
+        status == 0
+    }
+}
+
 /// Titles of all of app `pid`'s windows. Test builds only.
 #[cfg(feature = "e2e")]
 pub fn window_titles(pid: i32) -> Vec<String> {
@@ -318,6 +337,64 @@ pub fn paste_key_code() -> u16 {
         CFRelease(source);
         code.unwrap_or(ANSI_V)
     }
+}
+
+/// Posts ⌘⇧V ("Paste without formatting" / "Paste and match style" in
+/// Chrome, Google Slides, Docs and most editors), flags set explicitly like
+/// `post_paste_chord`. Main thread only.
+pub fn post_plain_paste_chord() -> Result<(), String> {
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+    const COMMAND: u16 = 55;
+    const SHIFT: u16 = 56;
+    let v = paste_key_code();
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .map_err(|_| "could not create a keyboard event source".to_string())?;
+    let both = CGEventFlags::CGEventFlagCommand | CGEventFlags::CGEventFlagShift;
+    let steps = [
+        (COMMAND, true, CGEventFlags::CGEventFlagCommand),
+        (SHIFT, true, both),
+        (v, true, both),
+        (v, false, both),
+        (SHIFT, false, CGEventFlags::CGEventFlagCommand),
+        (COMMAND, false, CGEventFlags::CGEventFlagNull),
+    ];
+    for (key, down, flags) in steps {
+        let event = CGEvent::new_keyboard_event(source.clone(), key, down)
+            .map_err(|_| "could not create the paste key event".to_string())?;
+        event.set_flags(flags);
+        event.post(CGEventTapLocation::HID);
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    Ok(())
+}
+
+/// Presses and releases one key with no modifiers (e.g. Tab = 48).
+pub fn post_key(key: u16) -> Result<(), String> {
+    use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    let source = CGEventSource::new(CGEventSourceStateID::Private)
+        .map_err(|_| "could not create a keyboard event source".to_string())?;
+    for down in [true, false] {
+        let event = CGEvent::new_keyboard_event(source.clone(), key, down)
+            .map_err(|_| "could not create a key event".to_string())?;
+        event.set_flags(CGEventFlags::CGEventFlagNull);
+        event.post(CGEventTapLocation::HID);
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    Ok(())
+}
+
+/// Whether ⌘, ⌥, ⌃ or ⇧ is physically held right now.
+pub fn modifiers_held() -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceFlagsState(state: i32) -> u64;
+    }
+    // kCGEventSourceStateHIDSystemState = 1; Shift, Control, Option, Command.
+    const MASK: u64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000;
+    unsafe { CGEventSourceFlagsState(1) & MASK != 0 }
 }
 
 /// Posts ⌘V with the Command flag set on every event, from a private event

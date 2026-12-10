@@ -1,4 +1,4 @@
-use crate::db;
+use crate::{db, rich_clipboard};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -52,8 +52,17 @@ pub fn spawn_monitor(app: AppHandle, data_dir: PathBuf, monitor: Arc<MonitorStat
             .map(|t| hash_bytes(t.as_bytes()))
             .or_else(|| db::most_recent_hash(&conn));
 
+        // The OS change counter of the clipboard last fully read. While it
+        // stays the same nothing is read: no wasted work, and on Windows the
+        // clipboard isn't opened every tick (which can make another app's
+        // copy or paste fail while Clipet holds it).
+        let mut last_token: Option<i64> = None;
+
         loop {
-            std::thread::sleep(Duration::from_millis(400));
+            // Short enough that a copy is cleaned (see clean_editor_copy)
+            // before a person can switch apps and paste; an unchanged
+            // clipboard costs one counter read per tick.
+            std::thread::sleep(Duration::from_millis(150));
 
             if monitor.paused.load(Ordering::Relaxed) {
                 let until = monitor.paused_until.load(Ordering::Relaxed);
@@ -63,6 +72,12 @@ pub fn spawn_monitor(app: AppHandle, data_dir: PathBuf, monitor: Arc<MonitorStat
                 monitor.paused.store(false, Ordering::Relaxed);
                 monitor.paused_until.store(0, Ordering::Relaxed);
             }
+
+            let token = rich_clipboard::change_token();
+            if token.is_some() && token == last_token {
+                continue;
+            }
+            last_token = token;
 
             // Password managers and similar apps mark what they copy as
             // private; it is never recorded (see `is_private_clipboard`).
@@ -87,18 +102,63 @@ pub fn spawn_monitor(app: AppHandle, data_dir: PathBuf, monitor: Arc<MonitorStat
                 }
             }
 
-            if let Ok(text) = clipboard.get_text() {
+            let text = match clipboard.get_text() {
+                Ok(text) => Some(text),
+                // Another app holds the clipboard for a moment: try again on
+                // the next tick instead of treating this copy as seen.
+                Err(arboard::Error::ClipboardOccupied) => {
+                    last_token = None;
+                    continue;
+                }
+                Err(_) => None,
+            };
+            if let Some(text) = text {
                 if !text.trim().is_empty() {
                     let h = hash_bytes(text.as_bytes());
-                    if Some(&h) != last_hash.as_ref() && !is_self_write(&monitor, &h) {
-                        ingest_text(&conn, &app, &text, &h);
+                    let is_new = Some(&h) != last_hash.as_ref();
+                    // Clipet's own writes never carry an editor's source URL,
+                    // so a copy from an editor is cleaned even when its text
+                    // matches something Clipet pasted earlier.
+                    let self_write = is_self_write(&monitor, &h);
+                    let clean = clean_editor_copies_enabled(&conn);
+                    if (self_write || !is_new) && !clean {
+                        continue;
+                    }
+                    // HTML/RTF of the same copy, kept with the text.
+                    let mut formats = rich_clipboard::read();
+                    if rich_clipboard::change_token() != token {
+                        // Something new was copied between the two reads;
+                        // the text and formats may not match. Read again.
+                        last_token = None;
+                        continue;
+                    }
+                    // Every copy from a code editor is cleaned, even one with
+                    // the same text as the last copy.
+                    let mut from_editor = false;
+                    if clean {
+                        if let Some(cleaned) = clean_editor_copy(&text, &formats, token) {
+                            formats = cleaned;
+                            last_token = rich_clipboard::change_token();
+                            from_editor = true;
+                        }
+                    }
+                    if is_new && (!self_write || from_editor) {
+                        ingest_text(&conn, &app, &text, &h, &formats);
                         last_hash = Some(h);
                     }
                     continue;
                 }
             }
 
-            if let Ok(img) = clipboard.get_image() {
+            let image = match clipboard.get_image() {
+                Ok(img) => Some(img),
+                Err(arboard::Error::ClipboardOccupied) => {
+                    last_token = None;
+                    continue;
+                }
+                Err(_) => None,
+            };
+            if let Some(img) = image {
                 let h = hash_bytes(&img.bytes);
                 if Some(&h) != last_hash.as_ref() && !is_self_write(&monitor, &h) {
                     ingest_image(&conn, &app, &data_dir, &img, &h);
@@ -209,6 +269,46 @@ fn is_private_clipboard() -> bool {
     false
 }
 
+/// Settings key for cleaning copies from code editors (on unless turned off).
+pub const CLEAN_EDITOR_COPIES: &str = "clean_editor_copies";
+
+pub fn clean_editor_copies_enabled(conn: &Connection) -> bool {
+    db::get_setting(conn, CLEAN_EDITOR_COPIES).as_deref() != Some("0")
+}
+
+/// Rewrites a copy from VS Code (or a fork) without its theme styling, so a
+/// plain ⌘V / Ctrl+V anywhere pastes the text and structure in the
+/// destination's own formatting (see rich_clipboard.rs). Returns the formats
+/// now on the clipboard, or `None` when nothing was changed. Only rewrites
+/// while the clipboard still holds that same copy (`token`).
+fn clean_editor_copy(
+    text: &str,
+    formats: &[rich_clipboard::Representation],
+    token: Option<i64>,
+) -> Option<Vec<rich_clipboard::Representation>> {
+    let source = rich_clipboard::source_url(formats)?;
+    if !rich_clipboard::is_code_editor_source(&source) {
+        return None;
+    }
+    let cleaned = rich_clipboard::cleaned_editor_copy(text, formats)?;
+    if rich_clipboard::change_token() != token {
+        return None; // something newer was copied meanwhile: leave it alone
+    }
+    match rich_clipboard::write(text, &cleaned) {
+        Ok(()) => {
+            crate::snippets::diag(&format!(
+                "clipboard: cleaned a code-editor copy; now {}",
+                rich_clipboard::describe(&cleaned)
+            ));
+            Some(cleaned)
+        }
+        Err(e) => {
+            crate::snippets::diag(&format!("clipboard: could not clean a code-editor copy: {e}"));
+            None
+        }
+    }
+}
+
 fn is_self_write(monitor: &Arc<MonitorState>, hash: &str) -> bool {
     monitor
         .last_self_write_hash
@@ -219,12 +319,19 @@ fn is_self_write(monitor: &Arc<MonitorState>, hash: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn ingest_text(conn: &Connection, app: &AppHandle, text: &str, hash: &str) {
+fn ingest_text(
+    conn: &Connection,
+    app: &AppHandle,
+    text: &str,
+    hash: &str,
+    formats: &[rich_clipboard::Representation],
+) {
     let id = uuid_like();
     let preview: String = text.chars().take(120).collect();
     let created_at = chrono::Utc::now().timestamp_millis();
     let kind = if looks_like_url(text) { "link" } else { "text" };
     db::insert_item(conn, &id, kind, text, &preview, "", created_at, hash);
+    db::set_rich_formats(conn, &id, hash, rich_clipboard::encode(formats).as_deref());
     crate::sync::journal::put(conn, &id);
     let _ = app.emit("clipflow://new-item", &id);
 }

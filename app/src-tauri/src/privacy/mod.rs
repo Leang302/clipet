@@ -1032,13 +1032,10 @@ pub fn badge_icon(base: &tauri::image::Image<'_>) -> tauri::image::Image<'static
 
 static REGISTERED: Mutex<Vec<tauri_plugin_global_shortcut::Shortcut>> = Mutex::new(Vec::new());
 
+/// The (configurable) Clipboard History shortcut, which privacy shortcuts
+/// must not take.
 fn history_shortcut() -> tauri_plugin_global_shortcut::Shortcut {
-    use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut};
-    #[cfg(target_os = "macos")]
-    let primary = Modifiers::SUPER;
-    #[cfg(not(target_os = "macos"))]
-    let primary = Modifiers::CONTROL;
-    Shortcut::new(Some(Modifiers::SHIFT | primary), Code::KeyV)
+    crate::popup_shortcut::current()
 }
 
 // ── Tauri commands ──────────────────────────────────────────────────────────

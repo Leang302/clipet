@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Clipet Paste Lab</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: light; --line: #d9dce3; --muted: #667085; --accent: #2f6fed; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 -apple-system, "Segoe UI", Roboto, sans-serif; color: #1d2433; background: #f4f6fa; }
+  header { padding: 14px 20px; background: #fff; border-bottom: 1px solid var(--line); display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  header h1 { font-size: 17px; margin: 0 12px 0 0; }
+  button { font: inherit; padding: 6px 11px; border: 1px solid var(--line); border-radius: 7px; background: #fff; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  main { display: grid; grid-template-columns: minmax(380px, 1fr) minmax(380px, 1.1fr); gap: 16px; padding: 16px 20px; }
+  section.card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  section.card h2 { font-size: 14px; margin: 0 0 8px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 4px 0 10px; }
+  /* Chat */
+  .chat { display: flex; flex-direction: column; gap: 8px; }
+  .transcript { min-height: 70px; max-height: 220px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px; background: #fafbfc; }
+  .msg { border-radius: 8px; padding: 6px 9px; background: #e9f0ff; margin: 0 0 6px; overflow-wrap: anywhere; }
+  .msg .meta { font-size: 11px; color: var(--muted); }
+  .composer-label { font-size: 12px; font-weight: 600; color: var(--muted); display: flex; justify-content: space-between; }
+  .composer { min-height: 56px; max-height: 180px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; background: #fff; outline: none; }
+  .composer:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #2f6fed22; }
+  textarea.composer, input.composer { width: 100%; font: inherit; resize: vertical; }
+  input.composer { min-height: 0; }
+  .composer pre, .msg pre { background: #f1f3f7; padding: 6px; border-radius: 6px; overflow: auto; }
+  /* Floating widget */
+  #widget { position: fixed; right: 20px; bottom: 20px; width: 380px; background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 12px 40px #0003; padding: 12px; display: none; z-index: 10; }
+  #widget header { padding: 0 0 8px; border: 0; background: none; justify-content: space-between; }
+  dialog { width: 420px; border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+  dialog::backdrop { background: #0004; }
+  /* Inspector */
+  #log { display: flex; flex-direction: column; gap: 8px; max-height: calc(100vh - 140px); overflow: auto; }
+  .entry { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; background: #fff; }
+  .entry.focus { background: #fbfbfd; color: var(--muted); padding: 4px 10px; }
+  .entry h3 { margin: 0 0 4px; font-size: 13px; }
+  .flag { display: inline-block; padding: 1px 6px; border-radius: 10px; margin: 2px 4px 2px 0; font-size: 11.5px; background: #eef1f6; }
+  .flag.bad { background: #fde8e8; color: #9b1c1c; }
+  .flag.good { background: #e4f6ea; color: #14632f; }
+  .types { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  details pre { white-space: pre-wrap; word-break: break-all; max-height: 160px; overflow: auto; background: #f6f7f9; padding: 6px; border-radius: 6px; }
+  body.popup main { grid-template-columns: 1fr; padding: 10px; }
+  body.popup header { padding: 8px 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Clipet Paste Lab</h1>
+  <div class="row" id="launchers" style="margin:0">
+    <button class="primary" data-open="popup">Open chat pop-up window</button>
+    <button data-open="popup-small">Open small pop-up (360×520)</button>
+    <button data-open="widget">Toggle in-page chat widget</button>
+    <button data-open="dialog">Open modal dialog chat</button>
+  </div>
+  <label class="hint" style="margin:0"><input type="checkbox" id="honorPre" checked> Sanitizing composer honors <code>white-space: pre*</code> (ProseMirror-like). Untick to mimic simpler editors.</label>
+</header>
+
+<main>
+  <div>
+    <section class="card" id="fixtures">
+      <h2>1 · Copy a test payload</h2>
+      <p class="hint">Each button puts a known payload on the real clipboard with the exact formats listed. Then paste it into a composer, natively (⌘V / Ctrl+V) or through Clipet (⌘⇧V / Ctrl+Shift+V, then Enter). The text is safe sample content.</p>
+      <div class="row">
+        <button data-fixture="vscode">VS Code / Claude Code shape (styled span, pre-wrap)</button>
+        <button data-fixture="structured">Structured HTML (lists, code, bold)</button>
+        <button data-fixture="markdown">Markdown, plain text only</button>
+        <button data-fixture="unicode">Unicode, emoji, tabs, CRLF</button>
+        <button data-fixture="report">Work report rows (for Google Slides tables)</button>
+      </div>
+      <p class="hint" id="fixtureStatus"></p>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <h2>2 · Paste here (main window)</h2>
+      <div data-chat="main"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2 style="display:flex;justify-content:space-between;align-items:center">3 · Inspector <span><label class="hint" style="margin:0"><input type="checkbox" id="showRaw"> show raw payloads</label> <button id="clearLog">Clear</button></span></h2>
+    <p class="hint">Every paste is listed with the formats the page received. Pop-ups report here too. Focus lines show whether a window or field lost focus while Clipet was open.</p>
+    <div id="log"></div>
+  </section>
+</main>
+
+<div id="widget">
+  <header><strong>Chat widget (in-page popover)</strong><button id="closeWidget">✕</button></header>
+  <div data-chat="widget"></div>
+</div>
+
+<dialog id="dlg">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><strong>Modal dialog chat</strong><button id="closeDlg">✕</button></div>
+  <div data-chat="dialog"></div>
+</dialog>
+
+<template id="chatTpl">
+  <div class="chat">
+    <div class="transcript" aria-label="Messages"></div>
+    <div class="composer-label"><span>Rich composer, native browser paste (contenteditable)</span></div>
+    <div class="composer" contenteditable="true" data-kind="native-rich"></div>
+    <div class="composer-label"><span>Chat composer, sanitizes HTML like Google Chat / Slack</span></div>
+    <div class="composer" contenteditable="true" data-kind="sanitizing"></div>
+    <div class="composer-label"><span>Plain textarea</span></div>
+    <textarea class="composer" rows="3" data-kind="textarea"></textarea>
+    <div class="composer-label"><span>Single-line input</span></div>
+    <input class="composer" data-kind="input">
+    <div class="row" style="margin:0"><button class="primary send">Send all</button><button class="clear">Clear composers</button></div>
+  </div>
+</template>
+
+<script>
+"use strict";
+const IS_POPUP = new URLSearchParams(location.search).has("popup");
+const WHERE = IS_POPUP ? "pop-up window" : "main window";
+const t0 = performance.timeOrigin;
+const now = () => new Date().toISOString().slice(11, 23);
+
+// ---------- Fixtures (safe sample content) ----------
+const SAMPLE_MD = [
+  "# Release notes",
+  "",
+  "Two fixes in this build:",
+  "",
+  "- **Paste** keeps line breaks",
+  "- Lists stay lists",
+  "  - nested item with two-space indent",
+  "1. first step",
+  "2. second step",
+  "",
+  "```js",
+  "function greet(name) {",
+  "\treturn `hi ${name}`; // tab-indented",
+  "}",
+  "```",
+  "",
+  "Last line ✅",
+].join("\n");
+
+const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+const FIXTURES = {
+  // The exact structure VS Code's Claude Code panel put on the clipboard
+  // (observed on macOS): one span, transparent text, dark background, and line
+  // breaks carried only by `white-space: pre-wrap`.
+  vscode: {
+    label: "VS Code / Claude Code shape",
+    html: "<meta charset='utf-8'><span style=\"color: rgba(0, 0, 0, 0); font-family: -apple-system, &quot;system-ui&quot;, &quot;Segoe UI&quot;, Roboto, sans-serif; font-size: 13px; font-style: normal; font-weight: 400; white-space: pre-wrap; background-color: rgb(32, 33, 34); display: inline !important; float: none;\">" + esc(SAMPLE_MD) + "</span>",
+    text: SAMPLE_MD,
+  },
+  structured: {
+    label: "Structured HTML",
+    html: "<meta charset='utf-8'><h3>Release notes</h3><p>Two fixes in this build:</p><ul><li><strong>Paste</strong> keeps line breaks</li><li>Lists stay lists<ul><li>nested item</li></ul></li></ul><ol><li>first step</li><li>second step</li></ol><pre><code>function greet(name) {\n\treturn `hi ${name}`; // tab-indented\n}</code></pre><p>Last line ✅ <a href=\"https://example.com\">link</a></p>",
+    text: SAMPLE_MD,
+  },
+  markdown: { label: "Markdown plain text", text: SAMPLE_MD },
+  // Weekly work report rows (sample data), shaped like a Google Sheets copy:
+  // tab-separated text plus a plain HTML table, without the header row.
+  report: (() => {
+    const rows = [
+      ["05/12/26", "[대시보드] FR: 위젯 정렬 순서 저장", "완료", "08/12/26", "2일", "UAT"],
+      ["05/12/26", "[조직도] FR: 부서 검색 결과 하이라이트", "완료", "08/12/26", "2일", "UAT"],
+      ["08/12/26", "[조직설정] SRT: 다중 선택 일괄 이동 기능", "진행", "10/12/26", "3일", "Out Token(Dev)"],
+      ["09/12/26", "[조직설정] BUG: 빈 조직 선택 시 목록 미표시 (회귀 오류 수정)", "진행", "10/12/26", "2일", "Out Token(Dev)"],
+    ];
+    return {
+      label: "Work report rows (Sheets-style table)",
+      text: rows.map((r) => r.join("\t")).join("\n"),
+      html: "<meta charset='utf-8'><table><tbody>" + rows.map((r) => "<tr>" + r.map((c) => `<td>${esc(c)}</td>`).join("") + "</tr>").join("") + "</tbody></table>",
+    };
+  })(),
+  unicode: {
+    label: "Unicode / emoji / tabs / CRLF",
+    text: "Khmer: សួស្តី\r\nKorean: 안녕하세요\r\nArabic (RTL): مرحبا\r\nEmoji: 👩🏽‍💻 🇰🇭 ❤️‍🔥\r\nTabs:\tcol1\tcol2\r\n    four-space indent\r\nMath: ∑ x² ≠ ∞",
+  },
+};
+
+function copyFixture(name) {
+  const f = FIXTURES[name];
+  // A copy-event handler writes the payload verbatim; the async Clipboard API
+  // would sanitize the HTML and change what is being tested.
+  const onCopy = e => {
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", f.text);
+    if (f.html) e.clipboardData.setData("text/html", f.html);
+  };
+  document.addEventListener("copy", onCopy, { once: true });
+  const ok = document.execCommand("copy");
+  const status = document.getElementById("fixtureStatus");
+  if (status) status.textContent = ok
+    ? `Copied “${f.label}”: text/plain${f.html ? " + text/html" : " only"} (${now()}).`
+    : "Copy was blocked. Click the button again.";
+}
+
+// ---------- Paste analysis ----------
+const STRUCTURAL = new Set(["p","div","br","ul","ol","li","pre","code","b","strong","i","em","u","s","strike","a","h1","h2","h3","h4","h5","h6","blockquote","table","tr","td","th","img","sub","sup","hr"]);
+
+function analyzeHtml(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const tags = {};
+  doc.body.querySelectorAll("*").forEach(el => { const n = el.localName; tags[n] = (tags[n] || 0) + 1; });
+  const structural = Object.keys(tags).filter(t => STRUCTURAL.has(t));
+  const styled = [...doc.body.querySelectorAll("[style]")];
+  const styleOf = prop => styled.map(el => el.style.getPropertyValue(prop)).filter(Boolean);
+  const colors = styleOf("color");
+  const bgs = styleOf("background-color");
+  const ws = styleOf("white-space");
+  const transparent = colors.some(c => /rgba\([^)]*,\s*0\)|transparent/.test(c));
+  const darkBg = bgs.some(c => { const m = c.match(/\d+/g); return m && m.length >= 3 && (+m[0] + +m[1] + +m[2]) / 3 < 80; });
+  const newlinesInText = (doc.body.textContent.match(/\n/g) || []).length;
+  return { tags, structural, transparent, darkBg, whiteSpace: [...new Set(ws)], colors: [...new Set(colors)], bgs: [...new Set(bgs)], newlinesInText, styleOnly: structural.length === 0 };
+}
+
+function analyzePaste(dt) {
+  const types = [...dt.types];
+  const sizes = types.map(t => {
+    if (t === "Files") return `Files×${dt.files.length}`;
+    const v = dt.getData(t);
+    return `${t} (${v.length} chars)`;
+  });
+  const text = dt.getData("text/plain");
+  const html = dt.getData("text/html");
+  const rtf = dt.getData("text/rtf");
+  const out = { types, sizes, text, html, rtf, flags: [] };
+  const flag = (label, kind = "") => out.flags.push({ label, kind });
+  if (text) {
+    const lines = text.split(/\r\n|\r|\n/).length;
+    flag(`${lines} line${lines === 1 ? "" : "s"}`);
+    if (/\r\n/.test(text)) flag("CRLF line endings");
+    if (/\t/.test(text)) flag(`${(text.match(/\t/g) || []).length} tab(s)`);
+    if (/[\u{10000}-\u{10FFFF}]/u.test(text)) flag("astral chars / emoji");
+    if (/^\s*([-*] |\d+\. |#+ |```)/m.test(text)) flag("markdown syntax in plain text");
+  }
+  if (html) {
+    const a = analyzeHtml(html);
+    out.analysis = a;
+    if (a.styleOnly) flag("HTML is a style-only wrapper (no structure)", "bad");
+    else flag(`HTML structure: ${a.structural.join(", ")}`, "good");
+    if (a.transparent) flag("transparent text colour", "bad");
+    if (a.darkBg) flag("dark background from source theme", "bad");
+    if (a.whiteSpace.length) flag(`line breaks rely on white-space: ${a.whiteSpace.join("/")}`, a.styleOnly ? "bad" : "");
+  } else if (types.includes("text/plain")) {
+    flag("plain text only", "good");
+  }
+  if (rtf) flag("RTF present");
+  return out;
+}
+
+// ---------- Logging (cross-window) ----------
+const channel = "BroadcastChannel" in window ? new BroadcastChannel("clipet-paste-lab") : null;
+function report(entry) {
+  entry.where = entry.where || WHERE;
+  entry.at = now();
+  if (IS_POPUP && window.opener && !window.opener.closed) {
+    try { window.opener.postMessage({ lab: entry }, "*"); } catch (_) { /* opener unreachable */ }
+  } else if (IS_POPUP && channel) {
+    channel.postMessage({ lab: entry });
+  }
+  renderEntry(entry);
+}
+window.addEventListener("message", e => { if (e.data && e.data.lab && !IS_POPUP) renderEntry(e.data.lab); });
+if (channel && !IS_POPUP) channel.onmessage = e => e.data && e.data.lab && renderEntry(e.data.lab);
+
+function renderEntry(entry) {
+  const log = document.getElementById("log");
+  if (!log) return;
+  const el = document.createElement("div");
+  if (entry.type === "focus") {
+    el.className = "entry focus";
+    el.textContent = `${entry.at} · ${entry.where} · ${entry.text}`;
+  } else {
+    el.className = "entry";
+    const showRaw = document.getElementById("showRaw").checked;
+    el.innerHTML = `<h3>${entry.at} · paste into <em>${esc(entry.kind)}</em> · ${esc(entry.where)}</h3>
+      <div class="types">${entry.sizes.map(esc).join(" · ") || "(no data)"}</div>
+      <div>${entry.flags.map(f => `<span class="flag ${f.kind}">${esc(f.label)}</span>`).join("")}</div>
+      <div class="hint" style="margin:2px 0 0">field focused ${entry.focusAgeMs} ms before paste · window had focus: ${entry.windowFocused}</div>
+      ${showRaw ? `<details><summary>raw payloads</summary>${entry.html ? `<b>text/html</b><pre>${esc(entry.html)}</pre>` : ""}<b>text/plain</b><pre>${esc(entry.text || "")}</pre></details>` : ""}`;
+  }
+  log.prepend(el);
+}
+
+// ---------- Composers ----------
+function sanitize(html, honorPre) {
+  // Keeps semantic structure, drops every attribute and style, as most chat
+  // composers do. Whitespace inside a style-only span collapses unless the
+  // editor reads `white-space: pre*` (ProseMirror does; many do not).
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const keep = new Set(["p","br","ul","ol","li","pre","code","b","strong","i","em","u","s","a","blockquote"]);
+  const block = new Set(["div","h1","h2","h3","h4","h5","h6","tr"]);
+  const outDoc = document.implementation.createHTMLDocument("");
+  function walk(node, parent, pre) {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        let t = child.nodeValue;
+        if (!pre) t = t.replace(/[\t\n\r ]+/g, " ");
+        if (pre && /\n/.test(t) && !(parent.closest && parent.closest("pre"))) {
+          t.split("\n").forEach((part, i) => { if (i) parent.appendChild(outDoc.createElement("br")); parent.appendChild(outDoc.createTextNode(part)); });
+        } else parent.appendChild(outDoc.createTextNode(t));
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      const name = child.localName;
+      const ws = child.style ? child.style.whiteSpace : "";
+      const childPre = pre || name === "pre" || (honorPre && /^pre/.test(ws || ""));
+      if (keep.has(name)) {
+        const el = outDoc.createElement(name);
+        if (name === "a" && /^https?:/.test(child.getAttribute("href") || "")) el.setAttribute("href", child.getAttribute("href"));
+        parent.appendChild(el);
+        walk(child, el, childPre);
+      } else if (block.has(name)) {
+        const el = outDoc.createElement(name.startsWith("h") && name.length === 2 ? "p" : "div");
+        if (el.localName === "p") { const b = outDoc.createElement("strong"); el.appendChild(b); walk(child, b, childPre); } else walk(child, el, childPre);
+        parent.appendChild(el);
+      } else if (!["script","style","meta","title","head"].includes(name)) {
+        walk(child, parent, childPre);
+      }
+    }
+  }
+  const root = outDoc.createElement("div");
+  walk(doc.body, root, false);
+  return root.innerHTML;
+}
+
+function plainToHtml(text) {
+  return text.split(/\r\n|\r|\n/).map(esc).join("<br>");
+}
+
+function insertHtmlAtCaret(html) {
+  document.execCommand("insertHTML", false, html);
+}
+
+function mountChat(host) {
+  const node = document.getElementById("chatTpl").content.cloneNode(true);
+  host.appendChild(node);
+  const chat = host.querySelector(".chat");
+  const label = host.dataset.chat;
+  const where = label === "main" ? WHERE : label === "widget" ? "in-page widget" : label === "dialog" ? "modal dialog" : WHERE;
+  chat.querySelectorAll(".composer").forEach(c => {
+    let focusedAt = performance.now();
+    c.addEventListener("focus", () => { focusedAt = performance.now(); report({ type: "focus", where, text: `${c.dataset.kind} focused` }); });
+    c.addEventListener("blur", () => report({ type: "focus", where, text: `${c.dataset.kind} lost focus` }));
+    c.addEventListener("paste", e => {
+      const a = analyzePaste(e.clipboardData);
+      report({ type: "paste", where, kind: c.dataset.kind, focusAgeMs: Math.round(performance.now() - focusedAt), windowFocused: document.hasFocus(), ...a });
+      if (c.dataset.kind === "sanitizing") {
+        e.preventDefault();
+        const honorPre = document.getElementById("honorPre") ? document.getElementById("honorPre").checked : true;
+        insertHtmlAtCaret(a.html ? sanitize(a.html, honorPre) : plainToHtml(a.text));
+      }
+      // native-rich, textarea and input: the browser's own paste runs.
+    });
+  });
+  chat.querySelector(".send").addEventListener("click", () => {
+    const transcript = chat.querySelector(".transcript");
+    chat.querySelectorAll(".composer").forEach(c => {
+      const isField = c.localName === "textarea" || c.localName === "input";
+      const value = isField ? c.value : c.innerHTML;
+      if (!value.trim()) return;
+      const msg = document.createElement("div");
+      msg.className = "msg";
+      msg.innerHTML = `<div class="meta">${esc(c.dataset.kind)} · ${now()}</div>` + (isField ? plainToHtml(value) : value);
+      transcript.appendChild(msg);
+      if (isField) c.value = ""; else c.innerHTML = "";
+    });
+    transcript.scrollTop = transcript.scrollHeight;
+  });
+  chat.querySelector(".clear").addEventListener("click", () => chat.querySelectorAll(".composer").forEach(c => { if ("value" in c && c.localName !== "div") c.value = ""; else c.innerHTML = ""; }));
+}
+
+document.querySelectorAll("[data-chat]").forEach(mountChat);
+document.querySelectorAll("[data-fixture]").forEach(b => b.addEventListener("click", () => copyFixture(b.dataset.fixture)));
+document.getElementById("clearLog").addEventListener("click", () => { document.getElementById("log").innerHTML = ""; });
+
+window.addEventListener("focus", () => report({ type: "focus", text: "window gained focus" }));
+window.addEventListener("blur", () => report({ type: "focus", text: "window lost focus (another app or window took it)" }));
+document.addEventListener("visibilitychange", () => report({ type: "focus", text: `visibility ${document.visibilityState}` }));
+
+if (IS_POPUP) {
+  document.body.classList.add("popup");
+  document.getElementById("title").textContent = "Pop-up chat";
+  document.getElementById("launchers").remove();
+  document.getElementById("fixtures").remove();
+  document.querySelector("main > section.card:last-child").remove();
+  window.addEventListener("beforeunload", () => report({ type: "focus", text: "pop-up closing" }));
+}
+
+document.querySelectorAll("[data-open]").forEach(b => b.addEventListener("click", () => {
+  const kind = b.dataset.open;
+  if (kind === "popup" || kind === "popup-small") {
+    const size = kind === "popup" ? "width=520,height=760" : "width=360,height=520";
+    const url = location.href.split("?")[0] + "?popup=" + Date.now();
+    const w = window.open(url, "_blank", `popup=yes,${size},left=80,top=80`);
+    if (!w) alert("The browser blocked the pop-up. Allow pop-ups for this page and try again.");
+  } else if (kind === "widget") {
+    const w = document.getElementById("widget");
+    w.style.display = w.style.display === "block" ? "none" : "block";
+  } else if (kind === "dialog") {
+    document.getElementById("dlg").showModal();
+  }
+}));
+document.getElementById("closeWidget").addEventListener("click", () => { document.getElementById("widget").style.display = "none"; });
+document.getElementById("closeDlg").addEventListener("click", () => document.getElementById("dlg").close());
+
+// For automated checks (tests/paste-lab.cjs).
+window.__pasteLab = { FIXTURES, analyzePaste, analyzeHtml, sanitize, plainToHtml };
+
+// Report-table mode (?table=1): an empty work-report table formatted like the
+// user's Google Slides table (bold dates, green status). Each cell is its own
+// editable field, so Tab moves to the next cell as in Slides. The title
+// summarizes what landed where (for the e2e harness).
+(function tableMode() {
+  const params = new URLSearchParams(location.search);
+  if (!params.has("table")) return;
+  const rows = Number(params.get("rows") || 4);
+  document.body.innerHTML = `
+    <style>
+      .rt { border-collapse: collapse; margin: 30px; font: 14px -apple-system, "Segoe UI", sans-serif; }
+      .rt th { color: #8a8f98; font-weight: 400; text-align: left; padding: 8px 12px; border-bottom: 1px solid #bbb; }
+      .rt td { padding: 10px 12px; border-bottom: 1px solid #e6e6e6; min-width: 60px; outline: none; }
+      .rt td:focus { background: #eef4ff; }
+      .rt td.date { font-weight: 700; }
+      .rt td.status { font-weight: 700; color: rgb(46, 125, 50); }
+      .rt td.task { min-width: 320px; }
+    </style>
+    <table class="rt"><thead><tr><th>시작일</th><th>업무내용</th><th>상태</th><th>마감일</th><th>기간</th><th>메모</th></tr></thead>
+    <tbody>${Array.from({ length: rows }, () => `<tr><td class="date" contenteditable></td><td class="task" contenteditable></td><td class="status" contenteditable></td><td class="date" contenteditable></td><td contenteditable></td><td contenteditable></td></tr>`).join("")}</tbody></table>`;
+  const cells = [...document.querySelectorAll(".rt td")];
+  const summarize = () => {
+    const values = cells.map((c) => c.innerText.trim());
+    const filled = values.filter(Boolean).length;
+    // Formatting kept = the text inherits the cell's style (no inline styles
+    // or foreign elements were pasted in).
+    const styled = cells.filter((c) => c.innerText.trim() && !c.querySelector("[style], span, font, b, strong, table")).length;
+    const boldDates = cells.filter((c) => c.classList.contains("date") && c.innerText.trim() && getComputedStyle(c).fontWeight === "700").length;
+    document.title = `CLIPETLAB-TABLE filled=${filled}/${cells.length} clean=${styled} bold-dates=${boldDates} r1=${values.slice(0, 6).join("|")} last=${values[values.length - 1] || "-"}`;
+  };
+  cells.forEach((c) => {
+    c.addEventListener("input", () => setTimeout(summarize, 20));
+    // In Slides an empty paragraph has no line break; keep cells single-line.
+    c.addEventListener("keydown", (e) => { if (e.key === "Enter") e.preventDefault(); });
+  });
+  setTimeout(() => { cells[0].focus(); summarize(); }, 100);
+  window.__reportTable = { cells, summarize };
+})();
+
+// Live end-to-end mode (?e2e=1, driven by Clipet's e2e build): the window
+// title mirrors what the focused composer holds, which the harness reads
+// through Accessibility. `focus=` picks the composer; "p" in the main window
+// opens the pop-up chat (a key press counts as a user gesture).
+(function e2eMode() {
+  const params = new URLSearchParams(location.search);
+  if (!params.has("e2e") || params.has("table")) return;
+  const which = params.get("focus") || "native-rich";
+  const name = IS_POPUP ? "CLIPETLAB-POPUP" : "CLIPETLAB-MAIN";
+  const composer = document.querySelector(`[data-chat] [data-kind="${which}"]`);
+  const summarize = () => {
+    const isField = composer.localName === "textarea" || composer.localName === "input";
+    const text = isField ? composer.value : composer.innerText;
+    const lines = text.split(/\r\n|\n/).filter((l) => l.trim()).length;
+    let extra = "";
+    if (!isField) {
+      const li = composer.querySelectorAll("li").length;
+      const pre = composer.querySelectorAll("pre").length;
+      const strong = composer.querySelectorAll("strong, b").length;
+      const walker = document.createTreeWalker(composer, NodeFilter.SHOW_TEXT);
+      let invisible = false;
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (n.nodeValue.trim() && /rgba\([^)]*,\s*0\)|transparent/.test(getComputedStyle(n.parentElement).color)) invisible = true;
+      }
+      extra = ` li=${li} pre=${pre} bold=${strong} invisible=${invisible ? "yes" : "no"}`;
+    }
+    const first = text.split(/\r\n|\n/)[0].slice(0, 24);
+    document.title = `${name} ${which} lines=${lines}${extra} first=${first || "-"}`;
+  };
+  composer.addEventListener("input", () => setTimeout(summarize, 30));
+  composer.addEventListener("paste", () => setTimeout(summarize, 120));
+  const focusIt = () => { if (document.activeElement !== composer) composer.focus(); };
+  if (IS_POPUP) {
+    window.addEventListener("load", focusIt);
+    setTimeout(focusIt, 150);
+  } else {
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "p" || e.target !== document.body) return;
+      e.preventDefault();
+      const url = location.href.split("?")[0] + `?popup=${Date.now()}&e2e=1&focus=${which}`;
+      window.open(url, "_blank", "popup=yes,width=520,height=760,left=120,top=120");
+    });
+  }
+  summarize();
+})();
+</script>
+</body>
+</html>

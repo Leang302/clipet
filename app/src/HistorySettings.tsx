@@ -15,6 +15,105 @@ function periodLabel(days: number): string {
   return days === 1 ? "1 day" : `${days} days`;
 }
 
+type ShortcutStatus = { shortcut: string; default: string; warning: string | null };
+
+const IS_MAC = navigator.platform.toUpperCase().includes("MAC");
+
+/** "Ctrl+Cmd+V" → "⌃⌘V" on macOS; unchanged elsewhere. */
+export function shortcutLabel(accelerator: string): string {
+  if (!IS_MAC) return accelerator;
+  const symbols: Record<string, string> = { ctrl: "⌃", control: "⌃", alt: "⌥", option: "⌥", shift: "⇧", cmd: "⌘", command: "⌘", super: "⌘" };
+  return accelerator.split("+").map((part) => symbols[part.toLowerCase()] ?? part).join("");
+}
+
+/** A key press as a shortcut string the backend parses, e.g. "Ctrl+Alt+V". */
+function acceleratorFrom(e: React.KeyboardEvent): string | null {
+  if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return null;
+  const code = e.code;
+  const key = code.startsWith("Key") ? code.slice(3) : code.startsWith("Digit") ? code.slice(5) : code;
+  const parts = [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && (IS_MAC ? "Cmd" : "Super")].filter(Boolean) as string[];
+  return [...parts, key].join("+");
+}
+
+/** The shortcut that opens Clipboard History: press keys to record one. */
+function PopupShortcut({ toast }: { toast: (msg: string, ms?: number) => void }) {
+  const [status, setStatus] = useState<ShortcutStatus | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => { invoke<ShortcutStatus>("popup_shortcut_get").then(setStatus).catch(() => {}); }, []);
+
+  const save = async (shortcut: string) => {
+    try {
+      const next = await invoke<ShortcutStatus>("popup_shortcut_set", { shortcut });
+      setStatus(next);
+      setError(null);
+      toast(`Clipboard History now opens with ${shortcutLabel(next.shortcut)}`);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (!recording) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === "Escape") { setRecording(false); return; }
+    const accelerator = acceleratorFrom(e);
+    if (!accelerator) return;
+    setRecording(false);
+    void save(accelerator);
+  };
+
+  if (!status) return null;
+  return (
+    <section>
+      <div className="hs-row">
+        <span>Open Clipboard History</span>
+        <span className="ds-inline">
+          <button
+            className={"icon-btn hs-shortcut" + (recording ? " recording" : "")}
+            aria-label="Clipboard History shortcut"
+            onClick={() => { setError(null); setRecording((r) => !r); }}
+            onKeyDown={onKeyDown}
+            onBlur={() => setRecording(false)}
+          >
+            {recording ? "Press keys…" : shortcutLabel(status.shortcut)}
+          </button>
+          {status.shortcut !== status.default && (
+            <button className="icon-btn" onClick={() => save(status.default)}>Reset</button>
+          )}
+        </span>
+      </div>
+      {error && <p className="hs-note warn" role="alert">{error}</p>}
+      {!error && status.warning && <p className="hs-note warn" role="status">{status.warning}</p>}
+      {!error && !status.warning && (
+        <p className="hs-note">Click, then press the keys you want. {shortcutLabel(IS_MAC ? "Cmd+Shift+V" : "Ctrl+Shift+V")} is left to apps for “Paste without formatting”.</p>
+      )}
+    </section>
+  );
+}
+
+/** Cleaning copies from VS Code and similar editors of their theme styling. */
+function CleanEditorCopies() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  useEffect(() => { invoke<boolean>("clean_editor_copies_get").then(setEnabled).catch(() => {}); }, []);
+  if (enabled === null) return null;
+  const toggle = async (next: boolean) => {
+    setEnabled(next);
+    await invoke("clean_editor_copies_set", { enabled: next }).catch(() => setEnabled(!next));
+  };
+  return (
+    <section>
+      <label className="hs-check">
+        <input type="checkbox" checked={enabled} onChange={(e) => toggle(e.target.checked)} />
+        Paste copies from VS Code without its theme colors
+      </label>
+      <p className="hs-note">Text, tables and lists copied from VS Code (including Claude Code) keep their structure but drop the editor's dark background, colors and fonts, so Google Slides, Docs and chats use their own formatting.</p>
+    </section>
+  );
+}
+
 /** History retention, recording pause and full clear, in one dialog. */
 export function HistorySettings(props: {
   totalItems: number;
@@ -156,6 +255,18 @@ export function HistorySettings(props: {
             </>
           )}
         </section>
+
+        <PopupShortcut toast={toast} />
+
+        <section>
+          <div className="hs-row">
+            <span>Smart Paste into a table</span>
+            <span className="hs-status">{shortcutLabel(IS_MAC ? "Ctrl+Alt+Cmd+V" : "Ctrl+Alt+Shift+V")}</span>
+          </div>
+          <p className="hs-note">Copy a table (from Claude, ChatGPT, a Markdown table or a spreadsheet), click the first empty cell of your table in Google Slides, Docs or Sheets, then press this. Clipet fills the cells one by one in your table's own formatting and skips the copied header row.</p>
+        </section>
+
+        <CleanEditorCopies />
 
         <section>
           <div className="hs-row">

@@ -5,7 +5,11 @@ mod e2e;
 mod ocr;
 #[cfg(target_os = "macos")]
 mod paste_target;
+mod paste_target_windows;
+mod popup_shortcut;
 mod privacy;
+mod rich_clipboard;
+mod smart_paste;
 mod retention;
 mod input;
 mod snippets;
@@ -42,7 +46,7 @@ struct EditorSession {
 #[derive(Default)]
 struct PasteCoordinator {
     operation: Mutex<()>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     previous_target: Mutex<PasteTarget>,
 }
 
@@ -56,12 +60,18 @@ pub(crate) struct PasteTarget {
     /// The text field that had focus, when the app exposes it.
     #[cfg(target_os = "macos")]
     pub(crate) element: Option<paste_target::ElementRef>,
+    /// Windows: the foreground window and its focused control.
+    #[cfg(windows)]
+    pub(crate) window: Option<paste_target_windows::WinTarget>,
 }
 
 enum PreparedClipboardPayload {
     Text {
         content: String,
         hash: String,
+        /// Rich formats written with the text (HTML, RTF), already checked
+        /// by `rich_clipboard::for_paste`. Empty: plain text only.
+        formats: Vec<rich_clipboard::Representation>,
     },
     Image {
         width: usize,
@@ -74,6 +84,30 @@ enum PreparedClipboardPayload {
         paths: Vec<PathBuf>,
         hash: String,
     },
+}
+
+impl PreparedClipboardPayload {
+    fn plain_text(content: String) -> Self {
+        Self::Text { hash: clipboard::hash_bytes(content.as_bytes()), content, formats: Vec::new() }
+    }
+
+    /// A history text item with the rich formats copied with it, minus any
+    /// that would paste worse than the plain text.
+    fn history_text(conn: &rusqlite::Connection, item: db::ClipItem) -> Self {
+        let stored = db::rich_formats(conn, &item.id)
+            .map(|stored| rich_clipboard::decode(&stored))
+            .unwrap_or_default();
+        let (formats, verdict) = rich_clipboard::for_paste(&item.content, stored);
+        if verdict.is_some() {
+            // Formats and sizes only, never content.
+            snippets::diag(&format!(
+                "paste: rich formats {:?}; writing {}",
+                verdict,
+                rich_clipboard::describe(&formats)
+            ));
+        }
+        Self::Text { hash: clipboard::hash_bytes(item.content.as_bytes()), content: item.content, formats }
+    }
 }
 
 struct PreparedSequentialItem {
@@ -174,6 +208,20 @@ fn pause_monitoring(monitor: tauri::State<Arc<MonitorState>>, minutes: Option<u3
     monitoring_status_of(&monitor)
 }
 
+/// Whether copies from VS Code (and forks) are cleaned of theme styling.
+#[tauri::command]
+fn clean_editor_copies_get(app: tauri::AppHandle) -> Result<bool, String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(clipboard::clean_editor_copies_enabled(&db::open(&data_dir)))
+}
+
+#[tauri::command]
+fn clean_editor_copies_set(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    db::set_setting(&db::open(&data_dir), clipboard::CLEAN_EDITOR_COPIES, if enabled { "1" } else { "0" });
+    Ok(())
+}
+
 /// Saves edited text back into a text/code/link item (the full viewer's Edit).
 #[tauri::command]
 fn update_item_text(app: tauri::AppHandle, id: String, content: String) -> Result<(), String> {
@@ -267,11 +315,9 @@ fn write_item_to_clipboard(
             .map_err(|e| e.to_string())?;
         *monitor.last_self_write_hash.lock().unwrap() = Some(hash);
     } else {
-        let hash = clipboard::hash_bytes(item.content.as_bytes());
-        clipboard
-            .set_text(&item.content)
-            .map_err(|e| e.to_string())?;
-        *monitor.last_self_write_hash.lock().unwrap() = Some(hash);
+        let conn = db::open(data_dir);
+        let payload = PreparedClipboardPayload::history_text(&conn, item.clone());
+        write_prepared_payload(&mut clipboard, monitor, &payload)?;
     }
     Ok(())
 }
@@ -381,7 +427,7 @@ fn copy_file_paths(
     write_prepared_payload(
         &mut system_clipboard,
         &monitor,
-        &PreparedClipboardPayload::Text { hash: clipboard::hash_bytes(text.as_bytes()), content: text },
+        &PreparedClipboardPayload::plain_text(text),
     )
 }
 
@@ -490,6 +536,7 @@ fn prepare_paste_plan(
 
     let mut prepared = Vec::with_capacity(items.len());
     for (item, image) in items.into_iter().zip(validated_images) {
+        let id = item.id.clone();
         let payload = if item.kind == "file" {
             let paths = available_file_paths(&item)?;
             PreparedClipboardPayload::Files {
@@ -504,15 +551,9 @@ fn prepare_paste_plan(
                 bytes: image.rgba_bytes,
             }
         } else {
-            PreparedClipboardPayload::Text {
-                hash: clipboard::hash_bytes(item.content.as_bytes()),
-                content: item.content,
-            }
+            PreparedClipboardPayload::history_text(conn, item)
         };
-        prepared.push(PreparedSequentialItem {
-            id: item.id,
-            payload,
-        });
+        prepared.push(PreparedSequentialItem { id, payload });
     }
 
     Ok(PastePlan::Sequential { items: prepared })
@@ -524,23 +565,33 @@ fn write_prepared_payload(
     payload: &PreparedClipboardPayload,
 ) -> Result<(), String> {
     let hash = match payload {
-        PreparedClipboardPayload::Text { content, hash } => {
-            clipboard.set_text(content).map_err(|e| e.to_string())?;
-            hash
+        PreparedClipboardPayload::Text { hash, .. }
+        | PreparedClipboardPayload::Files { hash, .. }
+        | PreparedClipboardPayload::Image { hash, .. } => hash,
+    };
+    // Marked as ours before the write, so the monitor can never see the new
+    // clipboard first and record Clipet's own paste as a fresh copy.
+    *monitor
+        .last_self_write_hash
+        .lock()
+        .map_err(|_| "clipboard monitor state is unavailable".to_string())? = Some(hash.clone());
+    match payload {
+        PreparedClipboardPayload::Text { content, formats, .. } => {
+            if formats.is_empty() {
+                clipboard.set_text(content).map_err(|e| e.to_string())?;
+            } else {
+                // Text, HTML and RTF as one clipboard update, so the
+                // destination picks the richest form it understands.
+                rich_clipboard::write(content, formats)?;
+            }
         }
-        PreparedClipboardPayload::Files { paths, hash } => {
+        PreparedClipboardPayload::Files { paths, .. } => {
             clipboard
                 .set()
                 .file_list(paths)
                 .map_err(|e| format!("the files could not be put on the clipboard: {e}"))?;
-            hash
         }
-        PreparedClipboardPayload::Image {
-            width,
-            height,
-            bytes,
-            hash,
-        } => {
+        PreparedClipboardPayload::Image { width, height, bytes, .. } => {
             clipboard
                 .set_image(arboard::ImageData {
                     width: *width,
@@ -548,13 +599,8 @@ fn write_prepared_payload(
                     bytes: bytes.as_slice().into(),
                 })
                 .map_err(|e| e.to_string())?;
-            hash
         }
-    };
-    *monitor
-        .last_self_write_hash
-        .lock()
-        .map_err(|_| "clipboard monitor state is unavailable".to_string())? = Some(hash.clone());
+    }
     Ok(())
 }
 
@@ -832,8 +878,20 @@ fn capture_previous_paste_target(coordinator: &PasteCoordinator) {
     }
 }
 
+/// Windows: remembers the foreground window (and its focused control) right
+/// before the popup takes focus. Opening from the tray or from Clipet itself
+/// keeps the previous target, as on macOS.
+#[cfg(windows)]
+fn capture_previous_paste_target(coordinator: &PasteCoordinator) {
+    let Some(window) = paste_target_windows::capture() else { return };
+    snippets::diag(&format!("paste: popup opened over pid {}", window.pid));
+    if let Ok(mut stored) = coordinator.previous_target.lock() {
+        *stored = PasteTarget { pid: Some(window.pid as i32), window: Some(window) };
+    }
+}
+
 fn snapshot_previous_paste_target(coordinator: &PasteCoordinator) -> Result<PasteTarget, String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         return coordinator
             .previous_target
@@ -842,7 +900,7 @@ fn snapshot_previous_paste_target(coordinator: &PasteCoordinator) -> Result<Past
             .map_err(|_| "paste target state is unavailable".to_string());
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = coordinator;
         Ok(PasteTarget::default())
@@ -926,6 +984,10 @@ pub(crate) fn return_focus_to_previous_app(
                         let handoff =
                             paste_target::refocus(pid, window, Duration::from_millis(400));
                         snippets::diag(&format!("paste: window handoff {handoff:?}"));
+                        if handoff == paste_target::Handoff::Closed {
+                            // ⌘V would land in another of the app's windows.
+                            return Err("The window you were pasting into was closed, so nothing was pasted. The item is on the clipboard; press ⌘V where you want it.".to_string());
+                        }
                         if handoff == paste_target::Handoff::Raised {
                             // Let the app move keyboard focus into the window's
                             // text field before ⌘V arrives.
@@ -952,7 +1014,25 @@ pub(crate) fn return_focus_to_previous_app(
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    // Windows: the captured window must still exist and be confirmed in front
+    // before Ctrl+V; otherwise nothing is pasted (see paste_target_windows).
+    #[cfg(windows)]
+    {
+        let _ = target_pid;
+        let started = Instant::now();
+        let handoff = paste_target_windows::restore(paste_target.window.as_ref(), Duration::from_millis(500));
+        match &handoff {
+            Ok(handoff) => snippets::diag(&format!(
+                "paste: window handoff {handoff:?} after {}ms; {}",
+                started.elapsed().as_millis(),
+                paste_target_windows::describe(paste_target.window.as_ref())
+            )),
+            Err(_) => snippets::diag("paste: window handoff refused; nothing pasted"),
+        }
+        handoff.map(|_| ())
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = target_pid;
         // There is no cross-platform foreground-process API. This fallback is
@@ -1284,10 +1364,7 @@ fn snippet_payload(
         );
         let template = format!("{base}{}", snippets::store::suffix_text(&snippet.suffix));
         let content = snippets::render_for_paste(&template, &snippet.parameters, values)?;
-        return Ok(PreparedClipboardPayload::Text {
-            hash: clipboard::hash_bytes(content.as_bytes()),
-            content,
-        });
+        return Ok(PreparedClipboardPayload::plain_text(content));
     };
     let rgba = image::load_from_memory_with_format(&png?, image::ImageFormat::Png)
         .map_err(|e| format!("the snippet's image is damaged: {e}"))?
@@ -1574,13 +1651,13 @@ fn keep_on_screen_after_move(win: &tauri::WebviewWindow, last_move: &Arc<Mutex<I
     });
 }
 
-fn toggle_history_window(app: &tauri::AppHandle) {
+pub(crate) fn toggle_history_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("history") {
         let visible = win.is_visible().unwrap_or(false);
         if visible {
             let _ = win.hide();
         } else {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             capture_previous_paste_target(&app.state::<Arc<PasteCoordinator>>());
             // Paste hides the whole app (see return_focus_to_previous_app);
             // a window of a hidden app won't come forward until the app is unhidden.
@@ -1689,6 +1766,10 @@ pub fn run() {
             sync::input_stop,
             sync::input_answer,
             sync::input_status,
+            clean_editor_copies_get,
+            clean_editor_copies_set,
+            popup_shortcut::popup_shortcut_get,
+            popup_shortcut::popup_shortcut_set,
             privacy::privacy_status,
             privacy::privacy_setup_password,
             privacy::privacy_change_password,
@@ -1740,8 +1821,9 @@ pub fn run() {
                 "open_history",
                 "Open Clipboard History",
                 true,
-                Some("CmdOrCtrl+Shift+V"),
+                Some(popup_shortcut::label_for_menu(app.handle())),
             )?;
+            app.manage(popup_shortcut::TrayItem(open_item.clone()));
             let capture_item =
                 MenuItem::with_id(app, "capture", "Capture Screenshot", true, None::<&str>)?;
             let pause_item =
@@ -1974,25 +2056,14 @@ pub fn run() {
                 });
             }
 
-            // Global shortcut: ⌘⇧V on macOS, Ctrl+Shift+V elsewhere. (SUPER is
-            // the Windows key on Windows — Win+Shift+V, next to the OS's own
-            // Win+V clipboard history — so it can't be used cross-platform.)
-            {
-                use tauri_plugin_global_shortcut::{
-                    Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState,
-                };
-                #[cfg(target_os = "macos")]
-                let primary = Modifiers::SUPER;
-                #[cfg(not(target_os = "macos"))]
-                let primary = Modifiers::CONTROL;
-                let shortcut = Shortcut::new(Some(Modifiers::SHIFT | primary), Code::KeyV);
-                let handle_for_shortcut = handle.clone();
-                app.global_shortcut()
-                    .on_shortcut(shortcut, move |_app, _shortcut, event| {
-                        if event.state() == ShortcutState::Pressed {
-                            toggle_history_window(&handle_for_shortcut);
-                        }
-                    })?;
+            // Global shortcut that opens Clipboard History (configurable; see
+            // popup_shortcut.rs for why it is no longer ⌘⇧V / Ctrl+Shift+V).
+            if let Err(e) = popup_shortcut::register_at_launch(&handle) {
+                eprintln!("[clipflow] the Clipboard History shortcut could not be registered: {e}");
+            }
+            // Smart Paste: fills an existing table cell by cell (smart_paste.rs).
+            if let Err(e) = smart_paste::register(&handle) {
+                eprintln!("[clipflow] the Smart Paste shortcut could not be registered: {e}");
             }
 
             // Click outside → popup hides. (Opening the editor hides it
@@ -2242,6 +2313,110 @@ mod paste_tests {
         assert_eq!(read.as_ref(), Some(&paths), "Paste File must publish every file, in order");
         // Clipet's own paste is recognized and not recorded again.
         assert_eq!(monitor.last_self_write_hash.lock().unwrap().as_deref(), Some(clipboard::hash_file_list(&paths).as_str()));
+    }
+
+    fn rich(format: &str, data: &str) -> rich_clipboard::Representation {
+        rich_clipboard::Representation { format: format.to_string(), data: data.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn rich_formats_belong_to_the_text_they_were_copied_with() {
+        let root = TestDataDir::new();
+        let conn = db::open(root.path());
+        let text = "Notes\n- one";
+        let hash = clipboard::hash_bytes(text.as_bytes());
+        db::insert_item(&conn, "rich", "text", text, text, "", 1, &hash);
+        let html = "<p>Notes</p><ul><li>one</li></ul>";
+        let stored = rich_clipboard::encode(&[rich(rich_clipboard::HTML_FORMAT, html)]);
+        db::set_rich_formats(&conn, "rich", &hash, stored.as_deref());
+
+        let item = db::get_item(&conn, "rich").unwrap();
+        match PreparedClipboardPayload::history_text(&conn, item) {
+            PreparedClipboardPayload::Text { content, formats, .. } => {
+                assert_eq!(content, text, "the text itself is never changed");
+                assert_eq!(formats, vec![rich(rich_clipboard::HTML_FORMAT, html)]);
+            }
+            _ => panic!("expected text"),
+        }
+
+        // Editing the text makes the old HTML stale: it is no longer pasted.
+        db::update_text(&conn, "rich", "Edited", "Edited", &clipboard::hash_bytes(b"Edited")).unwrap();
+        assert_eq!(db::rich_formats(&conn, "rich"), None);
+
+        // Rows from before this change have no formats and paste as before.
+        db::insert_item(&conn, "old", "text", "a\nb", "a", "", 2, &clipboard::hash_bytes(b"a\nb"));
+        match PreparedClipboardPayload::history_text(&conn, db::get_item(&conn, "old").unwrap()) {
+            PreparedClipboardPayload::Text { formats, .. } => assert!(formats.is_empty()),
+            _ => panic!("expected text"),
+        }
+    }
+
+    #[test]
+    fn style_only_html_from_vs_code_pastes_as_clean_text() {
+        let root = TestDataDir::new();
+        let conn = db::open(root.path());
+        let text = "# Title\n\n- one\n- two";
+        let hash = clipboard::hash_bytes(text.as_bytes());
+        db::insert_item(&conn, "vscode", "text", text, text, "", 1, &hash);
+        let span = "<meta charset='utf-8'><span style=\"color: rgba(0, 0, 0, 0); white-space: pre-wrap; background-color: rgb(32, 33, 34);\"># Title\n\n- one\n- two</span>";
+        db::set_rich_formats(&conn, "vscode", &hash, rich_clipboard::encode(&[rich(rich_clipboard::HTML_FORMAT, span)]).as_deref());
+        match PreparedClipboardPayload::history_text(&conn, db::get_item(&conn, "vscode").unwrap()) {
+            PreparedClipboardPayload::Text { content, formats, .. } => {
+                assert_eq!(content, text);
+                assert!(formats.is_empty(), "the invisible-text HTML must not reach the destination");
+            }
+            _ => panic!("expected text"),
+        }
+        // Still stored as copied, so nothing is lost.
+        assert!(db::rich_formats(&conn, "vscode").is_some());
+    }
+
+    /// Writes text + HTML + RTF to the real clipboard as one update and reads
+    /// every form back. The previous text and rich formats are put back
+    /// afterwards. On request only:
+    /// `cargo test rich_text_clipboard_roundtrip -- --ignored`.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    #[ignore]
+    fn rich_text_clipboard_roundtrip() {
+        let mut system = arboard::Clipboard::new().unwrap();
+        let saved_text = system.get_text().ok();
+        let saved_formats = rich_clipboard::read();
+
+        let text = "Line 1\r\n\tLine 2 — 안녕 ✅ 👩🏽‍💻";
+        #[cfg(target_os = "macos")]
+        let html = "<meta charset='utf-8'><ul><li><b>one</b></li><li>two</li></ul>".to_string();
+        #[cfg(windows)]
+        let html = {
+            // A CF_HTML block with correct offsets, exactly as an app writes it.
+            let fragment = "<ul><li><b>one</b></li><li>two</li></ul>";
+            let head = "Version:0.9\r\nStartHTML:0000000105\r\nEndHTML:EEEEEEEEEE\r\nStartFragment:FFFFFFFFFF\r\nEndFragment:GGGGGGGGGG\r\n";
+            let (pre, post) = ("<html><body><!--StartFragment-->", "<!--EndFragment--></body></html>");
+            let start = head.len() + pre.len();
+            head.replace("FFFFFFFFFF", &format!("{start:010}"))
+                .replace("GGGGGGGGGG", &format!("{:010}", start + fragment.len()))
+                .replace("EEEEEEEEEE", &format!("{:010}", start + fragment.len() + post.len()))
+                + pre + fragment + post
+        };
+        let rtf = "{\\rtf1\\ansi {\\b one}\\par two}";
+        let reps = vec![rich(rich_clipboard::HTML_FORMAT, &html), rich(rich_clipboard::RTF_FORMAT, rtf)];
+        let before = rich_clipboard::change_token();
+        rich_clipboard::write(text, &reps).unwrap();
+        let after = rich_clipboard::change_token();
+        let read_text = system.get_text().unwrap();
+        let read_formats = rich_clipboard::read();
+
+        if let Some(saved) = saved_text {
+            let _ = rich_clipboard::write(&saved, &saved_formats);
+        }
+        assert_ne!(before, after, "the change counter moves on every write");
+        assert_eq!(read_text, text, "text, CRLF, tab and emoji unchanged");
+        assert_eq!(read_formats, reps, "HTML and RTF come back byte for byte");
+        #[cfg(windows)]
+        assert_eq!(
+            rich_clipboard::html_fragment(rich_clipboard::HTML_FORMAT, &read_formats[0].data).as_deref(),
+            Some("<ul><li><b>one</b></li><li>two</li></ul>")
+        );
     }
 
     #[cfg(unix)]

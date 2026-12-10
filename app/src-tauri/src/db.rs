@@ -111,6 +111,12 @@ pub fn open(data_dir: &PathBuf) -> Connection {
         "origin TEXT NOT NULL DEFAULT ''",
         "pinned_at INTEGER NOT NULL DEFAULT 0",
         "edited_at INTEGER NOT NULL DEFAULT 0",
+        // Rich formats (HTML, RTF) copied with a text item, stored verbatim
+        // (see rich_clipboard.rs), and the content hash they belong to: an
+        // edit or a synced change of the text makes them stale, never wrong.
+        // Older rows have none and paste as plain text, as before.
+        "rich_formats TEXT",
+        "rich_formats_hash TEXT",
     ] {
         conn.execute(&format!("ALTER TABLE clip_items ADD COLUMN {column}"), [])
             .ok();
@@ -358,6 +364,27 @@ pub fn insert_item(
         ],
     )
     .expect("failed to insert clip item");
+}
+
+/// Stores the rich formats copied with text item `id`, whose text hashes to
+/// `content_hash`. `None` stores nothing.
+pub fn set_rich_formats(conn: &Connection, id: &str, content_hash: &str, formats: Option<&str>) {
+    conn.execute(
+        "UPDATE clip_items SET rich_formats = ?1, rich_formats_hash = ?2 WHERE id = ?3",
+        params![formats, formats.map(|_| content_hash), id],
+    )
+    .ok();
+}
+
+/// The rich formats of item `id`, if they still belong to its current text.
+pub fn rich_formats(conn: &Connection, id: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT rich_formats FROM clip_items
+         WHERE id = ?1 AND rich_formats IS NOT NULL AND rich_formats_hash = content_hash",
+        params![id],
+        |row| row.get(0),
+    )
+    .ok()
 }
 
 pub fn most_recent_hash(conn: &Connection) -> Option<String> {

@@ -12,7 +12,7 @@ Built with Tauri 2 (Rust) + React/TypeScript + SQLite.
 ## Features
 
 **Clipboard history**
-- Press **⌘⇧V** (Ctrl+Shift+V on Windows) anywhere to open the popup, pick an item with the arrow keys and press **Enter**. Clipet hands focus back to the exact window you came from and pastes there.
+- Press **⌃⌘V** (Ctrl+Alt+V on Windows) anywhere to open the popup (change it in **Settings → Open Clipboard History**; ⌘⇧V / Ctrl+Shift+V is left to apps for “Paste without formatting”), pick an item with the arrow keys and press **Enter**. Clipet hands focus back to the exact window you came from and pastes there.
 - Text, links, code, images, screenshots and **files and folders** are all recorded, sorted into categories, and can be favorited or pinned.
 - A slim icon sidebar switches categories; hover over an icon (or tab to it) to see its name and item count.
 - Select several items (Shift / ⌘-click) to paste them in order, or several images to paste them as one batch.
@@ -114,7 +114,7 @@ choose **More info → Run anyway**.
 
 - **Password fields:** while a password field has focus, macOS hides typing from every app, so snippets
   can't expand there. Clipet respects that and doesn't work around it. To insert a snippet into a password
-  field, open Clipet (⌘⇧V) → **Snippets** → **Enter**. If a browser leaves its password field
+  field, open Clipet (⌃⌘V) → **Snippets** → **Enter**. If a browser leaves its password field
   focused in the background, typing stays hidden everywhere. Leave that field or restart the
   browser, and the Snippets view will tell you which app is blocking it.
 - **Snippets with values from Clipet's window:** selecting one and pressing **Enter** (or **Fill in & paste…**) asks for its values first; a raw `{{…}}` template is never pasted.

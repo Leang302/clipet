@@ -661,3 +661,5 @@ html[data-window="privacy"] body { font-family: var(--sans); color: var(--text-m
 @media (prefers-reduced-transparency: reduce) {
   .pv-card { background: var(--bg-solid); }
 }
+.hs-shortcut { min-width: 92px; font-variant-numeric: tabular-nums; }
+.hs-shortcut.recording { border-color: var(--accent, #2f6fed); color: var(--accent, #2f6fed); }
